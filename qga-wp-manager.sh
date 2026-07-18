@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # qga-wp-manager.sh - bezbedno WordPress odrzavanje preko QEMU Guest Agenta.
-# Podrazumevani profil: wp2shell. Sve izmene zahtevaju eksplicitnu komandu.
+# Pokretanje bez argumenata otvara interaktivni meni. Podrazumevani profil je
+# wp2shell. Sve izmene zahtevaju jasnu potvrdu neposredno pre izvrsavanja.
 #
 # Ugradjeni izvori mogu se pregledati komandom:
 #   qga-wp-manager.sh extract-sources --output-dir DIREKTORIJUM
@@ -10,9 +11,9 @@ set -u
 umask 077
 export LC_ALL=C
 
-manager_version='1.0.0'
+manager_version='1.1.0'
 manager_self="${BASH_SOURCE[0]}"
-manager_command="${1:-help}"
+manager_command="${1:-menu}"
 if (($# > 0)); then shift; fi
 
 manager_profile='wp2shell'
@@ -24,9 +25,13 @@ manager_confirm=''
 
 usage() {
     cat <<'USAGE'
-QGA WordPress Manager 1.0.0
+QGA WordPress Manager 1.1.0
 
-Upotreba:
+Preporuceno:
+  Pokreni bez argumenata za interaktivni meni:
+  ./qga-wp-manager.sh
+
+Napredna automatizacija:
   qga-wp-manager.sh host-check [opcije]
   qga-wp-manager.sh inventory [opcije]
   qga-wp-manager.sh audit --inventory FAJL [--profile wp2shell|minor]
@@ -268,7 +273,246 @@ extract_sources_for_review() {
     printf 'Izvori izdvojeni u: %s\n' "$destination"
 }
 
+menu_pause() {
+    printf '\nPritisni Enter za povratak u meni...'
+    IFS= read -r _ || true
+}
+
+menu_banner() {
+    if [[ -t 1 && -n "${TERM:-}" && "$TERM" != 'dumb' ]]; then
+        clear 2>/dev/null || true
+    fi
+    cat <<MENU
+============================================================
+ QGA WordPress Manager ${manager_version}
+============================================================
+ Libvirt URI : ${manager_uri}
+ Profil      : ${manager_profile}
+ Izvestaji   : ${manager_output_dir}
+
+  1) Proveri hypervisor, zavisnosti i QEMU Guest Agent
+  2) Kompletna bezbedna provera - wp2shell profil (preporuceno)
+  3) Kompletna provera svih minor update-a
+  4) Napravi samo inventar domena
+  5) Pronadji i analiziraj WordPress instalacije
+  6) Dry-run / preflight nad postojecim audit TSV-om
+  7) Pripremi WP-CLI gde nedostaje
+  8) Primeni minor update uz DB backup
+  9) Promeni URI, profil ili direktorijum izvestaja
+ 10) Izdvoji ugradjene module radi revizije
+  0) Izlaz
+MENU
+}
+
+menu_choose_profile() {
+    local choice
+    printf '\nIzaberi profil:\n'
+    printf '  1) wp2shell - samo poznati pogodjeni opseg [podrazumevano]\n'
+    printf '  2) minor    - sve WordPress instalacije, ista major.minor grana\n'
+    printf 'Izbor [1]: '
+    IFS= read -r choice || return 1
+    case "${choice:-1}" in
+        1) manager_profile='wp2shell' ;;
+        2) manager_profile='minor' ;;
+        *) printf 'Nevazeci izbor.\n' >&2; return 1 ;;
+    esac
+}
+
+menu_latest_file() {
+    local pattern="$1"
+    local candidate
+    local latest=''
+    local nullglob_was_set=0
+
+    shopt -q nullglob && nullglob_was_set=1
+    shopt -s nullglob
+    for candidate in "$manager_output_dir"/$pattern; do
+        [[ -f "$candidate" ]] || continue
+        if [[ -z "$latest" || "$candidate" -nt "$latest" ]]; then
+            latest="$candidate"
+        fi
+    done
+    ((nullglob_was_set == 1)) || shopt -u nullglob
+    printf '%s\n' "$latest"
+}
+
+menu_prompt_file() {
+    local label="$1"
+    local pattern="$2"
+    local latest
+    local selected
+
+    latest="$(menu_latest_file "$pattern")"
+    printf '\n%s\n' "$label" >&2
+    if [[ -n "$latest" ]]; then
+        printf 'Najnoviji pronadjeni fajl: %s\n' "$latest" >&2
+        printf 'Enter prihvata najnoviji, ili unesi drugu putanju: ' >&2
+    else
+        printf 'Unesi putanju: ' >&2
+    fi
+    IFS= read -r selected || return 1
+    selected="${selected:-$latest}"
+    if [[ -z "$selected" || ! -f "$selected" ]]; then
+        printf 'Fajl ne postoji.\n' >&2
+        return 1
+    fi
+    printf '%s\n' "$selected"
+}
+
+menu_show_result() {
+    local rc="$1"
+    if ((rc == 0)); then
+        printf '\nZAVRSENO: sve obradjene stavke su prosle.\n'
+    else
+        printf '\nZAVRSENO SA STATUSOM %s: pregledaj TSV rezime i kompletan LOG.\n' "$rc"
+        printf 'Nenulti status cesto znaci da je jedna stavka bezbedno preskocena.\n'
+    fi
+}
+
+menu_settings() {
+    local value
+    local answer
+
+    printf '\nLibvirt URI [%s]: ' "$manager_uri"
+    IFS= read -r value || return 1
+    [[ -z "$value" ]] || manager_uri="$value"
+
+    menu_choose_profile || return 1
+
+    printf '\nDirektorijum za izvestaje [%s]: ' "$manager_output_dir"
+    IFS= read -r value || return 1
+    value="${value:-$manager_output_dir}"
+    if [[ ! -d "$value" ]]; then
+        printf 'Direktorijum ne postoji. Napravi ga sa mode 0700? [y/N]: '
+        IFS= read -r answer || return 1
+        if [[ "$answer" == 'y' || "$answer" == 'Y' ]]; then
+            mkdir -m 0700 -p -- "$value" || return 1
+        else
+            return 1
+        fi
+    fi
+    [[ -w "$value" ]] || { printf 'Direktorijum nije upisiv.\n' >&2; return 1; }
+    manager_output_dir="$(cd -P -- "$value" && pwd)"
+}
+
+interactive_menu() {
+    local choice
+    local rc
+    local selected
+    local confirmation
+
+    extract_runtime_modules
+    while true; do
+        menu_banner
+        printf '\nIzbor: '
+        IFS= read -r choice || return 0
+        case "$choice" in
+            1)
+                host_check; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            2|3)
+                if [[ "$choice" == '2' ]]; then
+                    manager_profile='wp2shell'
+                else
+                    manager_profile='minor'
+                fi
+                printf '\nPokrecem inventory + audit + dry-run sa profilom %s.\n' "$manager_profile"
+                run_full_check; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            4)
+                run_inventory; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            5)
+                menu_choose_profile || { menu_pause; continue; }
+                selected="$(menu_prompt_file 'Izaberi domain-inventory TSV.' 'domain-inventory-*.tsv')" || {
+                    menu_pause; continue;
+                }
+                manager_inventory="$selected"
+                run_audit; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            6)
+                menu_choose_profile || { menu_pause; continue; }
+                selected="$(menu_prompt_file 'Izaberi wordpress-audit TSV.' 'wordpress-audit-*.tsv')" || {
+                    menu_pause; continue;
+                }
+                manager_audit="$selected"
+                run_update_mode ''; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            7)
+                menu_choose_profile || { menu_pause; continue; }
+                selected="$(menu_prompt_file 'Izaberi audit TSV koriscen za pripremu.' 'wordpress-audit-*.tsv')" || {
+                    menu_pause; continue;
+                }
+                manager_audit="$selected"
+                printf '\nPREPARE moze instalirati /usr/local/bin/wp u gostima.\n'
+                printf 'WordPress core i DB sema se ne azuriraju.\n'
+                printf 'Za nastavak ukucaj tacno PREPARE: '
+                IFS= read -r confirmation || confirmation=''
+                if [[ "$confirmation" != 'PREPARE' ]]; then
+                    printf 'Otkazano.\n'
+                    menu_pause
+                    continue
+                fi
+                run_update_mode '--prepare'; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            8)
+                menu_choose_profile || { menu_pause; continue; }
+                selected="$(menu_prompt_file 'Izaberi provereni wordpress-audit TSV.' 'wordpress-audit-*.tsv')" || {
+                    menu_pause; continue;
+                }
+                manager_audit="$selected"
+                printf '\nUPOZORENJE: APPLY menja WordPress core i moze azurirati prevode.\n'
+                printf 'Pre svakog update-a pravi SQL backup; ne pravi backup core fajlova.\n'
+                printf 'Neuspesne instalacije se fail-closed preskacu, ostale nastavljaju.\n'
+                printf 'Za nastavak ukucaj tacno APPLY: '
+                IFS= read -r confirmation || confirmation=''
+                if [[ "$confirmation" != 'APPLY' ]]; then
+                    printf 'Otkazano.\n'
+                    menu_pause
+                    continue
+                fi
+                run_update_mode '--apply'; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            9)
+                menu_settings || true
+                menu_pause
+                ;;
+            10)
+                extract_sources_for_review; rc=$?
+                menu_show_result "$rc"
+                menu_pause
+                ;;
+            0|q|Q)
+                printf 'Izlaz.\n'
+                return 0
+                ;;
+            *)
+                printf 'Nepoznat izbor.\n' >&2
+                menu_pause
+                ;;
+        esac
+    done
+}
+
 case "$manager_command" in
+    menu)
+        interactive_menu
+        exit $?
+        ;;
     help|-h|--help)
         usage
         exit 0
